@@ -1,5 +1,7 @@
 name: 🔄 Sync upstream and dispatch deployment
 
+# Fork-maintained workflow (verified with a controlled sync update on 2026-12-23).
+
 on:
   schedule:
     # Every six hours. GitHub runs scheduled workflows on the default branch.
