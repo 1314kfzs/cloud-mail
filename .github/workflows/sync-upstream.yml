@@ -1,0 +1,139 @@
+name: 🔄 Sync upstream and dispatch deployment
+
+on:
+  schedule:
+    # Every six hours. GitHub runs scheduled workflows on the default branch.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: 'Repository to sync from (defaults to the official upstream)'
+        required: false
+        default: 'maillab/cloud-mail'
+        type: string
+      source_ref:
+        description: 'Branch or tag to sync from'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync-and-dispatch:
+    name: 🔄 Sync main and request deployment
+    runs-on: ubuntu-latest
+    steps:
+      - name: 🚚 Checkout fork main with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: ⚙️ Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 🔀 Sync upstream into fork main
+        id: sync
+        env:
+          SOURCE_REPOSITORY: ${{ inputs.source_repository || 'maillab/cloud-mail' }}
+          SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$SOURCE_REF" =~ ^[A-Za-z0-9._/-]+$ ]]
+
+          git remote add upstream "https://github.com/${SOURCE_REPOSITORY}.git"
+          git fetch --no-tags upstream "$SOURCE_REF"
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          BEFORE_SHA=$(git rev-parse HEAD)
+          echo "before_sha=$BEFORE_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "Fork main already contains ${SOURCE_REPOSITORY}@${SOURCE_REF} (${UPSTREAM_SHA})."
+            exit 0
+          fi
+
+          echo "New upstream commits detected; merging into fork main..."
+          git merge --no-edit "$UPSTREAM_SHA"
+          AFTER_SHA=$(git rev-parse HEAD)
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "after_sha=$AFTER_SHA" >> "$GITHUB_OUTPUT"
+          git log --oneline --max-count=5
+
+          # Pushes made with GITHUB_TOKEN do not start push-triggered workflows,
+          # so the official deploy workflow is dispatched explicitly below.
+          git push origin HEAD:main
+
+      - name: 🚀 Dispatch official Cloudflare deployment
+        if: steps.sync.outputs.updated == 'true'
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AFTER_SHA: ${{ steps.sync.outputs.after_sha }}
+        run: |
+          set -euo pipefail
+          echo "Requesting workflow_dispatch for deploy-cloudflare.yml..."
+          gh workflow run deploy-cloudflare.yml --repo "${{ github.repository }}" --ref main
+          echo "workflow_dispatch request accepted."
+
+          # Give the API a short window to list the dispatched run so its ID can
+          # be recorded in this run's summary. The deployment itself continues
+          # independently and is not waited for here.
+          RUN_ID=""
+          for attempt in $(seq 1 20); do
+            RUN_ID=$(gh run list --repo "${{ github.repository }}" \
+              --workflow deploy-cloudflare.yml \
+              --event workflow_dispatch \
+              --branch main \
+              --limit 20 \
+              --json databaseId,headSha,status,url \
+              --jq ".[] | select(.headSha == \"$AFTER_SHA\") | .databaseId" \
+              | head -n 1 || true)
+            if [ -n "$RUN_ID" ]; then break; fi
+            sleep 3
+          done
+          echo "deploy_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          if [ -n "$RUN_ID" ]; then
+            echo "Deployment run: https://github.com/${{ github.repository }}/actions/runs/$RUN_ID"
+          else
+            echo "Deployment was dispatched; its run ID was not listed within the wait window."
+          fi
+
+      - name: 📝 Publish sync summary
+        if: always()
+        env:
+          UPDATED: ${{ steps.sync.outputs.updated }}
+          BEFORE_SHA: ${{ steps.sync.outputs.before_sha }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha }}
+          AFTER_SHA: ${{ steps.sync.outputs.after_sha }}
+          DEPLOY_RUN_ID: ${{ steps.dispatch.outputs.deploy_run_id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          {
+            echo "## Upstream sync"
+            echo ""
+            echo "- Previous fork main: \`${BEFORE_SHA:-unknown}\`"
+            echo "- Checked upstream commit: \`${UPSTREAM_SHA:-unknown}\`"
+            echo "- Upstream update found: \`${UPDATED:-unknown}\`"
+            echo "- Fork main after sync: \`${AFTER_SHA:-unchanged}\`"
+            if [ "${UPDATED:-}" = "true" ]; then
+              echo "- Explicit \`workflow_dispatch\` requested for \`deploy-cloudflare.yml\`"
+              if [ -n "${DEPLOY_RUN_ID:-}" ]; then
+                echo "- Deployment run: https://github.com/${REPOSITORY}/actions/runs/${DEPLOY_RUN_ID}"
+              fi
+            else
+              echo "- Fork is already up to date; no deployment requested."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
